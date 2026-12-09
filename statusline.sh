@@ -100,7 +100,53 @@ current=$(( input_tokens + cache_create + cache_read ))
 used_tokens=$(format_tokens $current)
 total_tokens=$(format_tokens $size)
 
-if [ "$size" -gt 0 ]; then
+# Since 2.1.336 Claude Code's used_percentage (and /context) counts against the auto-compact window,
+# which can come from settings in any scope, per-model settings, an env var or "auto". The script
+# cannot resolve all of them, so it takes Claude's percentage as the truth and shows a total only
+# when a window it can see agrees with that percentage; otherwise it shows the tokens alone.
+builtin_pct=$(echo "$input" | jq -r '.context_window.used_percentage | if type == "number" then (. + 0.5 | floor) else empty end' 2>/dev/null)
+if [ "$builtin_pct" -ge 0 ] 2>/dev/null; then
+    pct_used=$builtin_pct
+    if [ "$current" -gt 0 ]; then
+        # candidate windows: the env override (Claude raises it to at least 100k), autoCompactWindow
+        # in the user and project settings files (unless auto-compact is off there), the model window.
+        # Managed and per-model settings are not read; a window from them shows no total, or rarely
+        # a wrong one, while the percentage stays Claude's own.
+        env_window=""
+        if [[ "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:-}" =~ ^([0-9]{1,9})([kKmM]?)$ ]]; then
+            case "${BASH_REMATCH[2]}" in
+                k|K) env_window=$(( 10#${BASH_REMATCH[1]} * 1000 )) ;;
+                m|M) env_window=$(( 10#${BASH_REMATCH[1]} * 1000000 )) ;;
+                *) env_window=$(( 10#${BASH_REMATCH[1]} )) ;;
+            esac
+            [ "$env_window" -lt 100000 ] && env_window=100000
+        fi
+        project_dir=$(echo "$input" | jq -r '.workspace.project_dir // .cwd // empty' 2>/dev/null)
+        settings_window=""
+        for sf in "$claude_config_dir/settings.json" ${project_dir:+"$project_dir/.claude/settings.json" "$project_dir/.claude/settings.local.json"}; do
+            [ -f "$sf" ] || continue
+            settings_window+=" $(jq -r 'if .autoCompactEnabled == false then empty else (.autoCompactWindow // empty) end' "$sf" 2>/dev/null)"
+        done
+        # a window counts when its exact percentage fits Claude's, floored or rounded (pct-0.5 to pct+1);
+        # it is shown only when exactly one distinct window counts, because at
+        # low usage several windows give the same rounded percentage
+        match=""; matches=0
+        for w in $env_window $settings_window $size; do
+            [ "$w" -gt 0 ] 2>/dev/null || continue
+            [ "$w" -gt "$size" ] && w=$size
+            [ "$w" = "$match" ] && continue
+            diff_milli=$(( current * 100000 / w - pct_used * 1000 ))
+            if [ "$diff_milli" -ge -500 ] && [ "$diff_milli" -lt 1000 ]; then
+                match=$w; matches=$(( matches + 1 ))
+            fi
+        done
+        total_tokens=""
+        if [ "$matches" -eq 1 ]; then
+            total_tokens=$(format_tokens $match)
+            size=$match
+        fi
+    fi
+elif [ "$size" -gt 0 ]; then
     pct_used=$(( current * 100 / size ))
 else
     pct_used=0
@@ -173,7 +219,7 @@ if [ -n "$cwd" ]; then
 fi
 
 out+="${SEGSEP}"
-out+="${orange}${used_tokens}/${total_tokens}${reset} ${dim}(${reset}${green}${pct_used}%${reset}${dim})${reset}"
+out+="${orange}${used_tokens}${total_tokens:+/$total_tokens}${reset} ${dim}(${reset}${green}${pct_used}%${reset}${dim})${reset}"
 # ===== Prompt cache stats (own line; Claude Code v2.1.251+) =====
 # Absent until the main conversation's first API response.
 cache_line=""
